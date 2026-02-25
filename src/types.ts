@@ -12,8 +12,9 @@ export type PaneKind = "text" | "ltext";
 export type LTextLayout = {
   // ratios relative to pane inner content area (after padding + header)
   topHeightRatio: number; // e.g. 0.42
-  topWidthRatio: number;  // e.g. 0.62
-  gap: number;            // px gap between top and bottom region
+  topWidthRatio: number; // e.g. 0.62
+  gap: number; // px gap between top and bottom region
+  side: "left" | "right";
 };
 
 export interface Pane {

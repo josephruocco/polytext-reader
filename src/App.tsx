@@ -49,7 +49,6 @@ export default function App() {
             style={styles.btn}
             onClick={() => selectedPane && makeLShapeFromPane(selectedPane.id)}
             disabled={!selectedPane}
-            title="Toggle L-shape rendering for the selected pane"
           >
             Make L-shape
           </button>
@@ -58,7 +57,6 @@ export default function App() {
             style={styles.btn}
             onClick={() => selectedPane && mirrorLShapeSide(selectedPane.id)}
             disabled={!selectedPane || selectedPane.kind !== "ltext"}
-            title="Flip the L-shape left/right"
           >
             Mirror L
           </button>
@@ -118,7 +116,7 @@ export default function App() {
       </div>
 
       <div style={styles.footer}>
-        Canvas L-flow: line width changes with Y while scrolling.
+        Viewport-anchored L-flow (B): widths depend on screen position, so they change as you scroll.
       </div>
     </div>
   );
@@ -218,7 +216,7 @@ function PaneWindow(props: {
         </div>
 
         {pane.kind === "ltext" ? (
-          <CanvasLTextBody pane={pane} source={source} />
+          <ViewportLTextCanvas pane={pane} source={source} />
         ) : (
           <div
             style={{
@@ -241,28 +239,26 @@ function PaneWindow(props: {
 }
 
 /**
- * True L-flow rendering:
- * - one continuous text stream
- * - line width depends on y
- *   - if y < topH: width = topW and x depends on side (left/right)
- *   - else: width = bodyW and x = 0
- * - uses canvas for measure + draw
- * - scroll container drives which lines are drawn
+ * Option B: viewport-anchored cutout.
+ * - On every scroll (wheel), we advance the start token.
+ * - We then lay out *only the viewport* from that token.
+ * - Width is determined by viewport y:
+ *     y < topH => narrow region
+ *     else     => full width
+ * This gives the effect: line widths change as you scroll, anywhere in the document.
  */
-function CanvasLTextBody({ pane, source }: { pane: Pane; source?: TextSource }) {
+function ViewportLTextCanvas({ pane, source }: { pane: Pane; source?: TextSource }) {
   const headerPx = 34;
-
   const pad = pane.padding;
   const innerH = Math.max(1, pane.h - headerPx);
 
-  // Content box (inside padding)
   const bodyW = Math.max(1, pane.w - pad * 2);
   const bodyH = Math.max(1, innerH - pad * 2);
 
   const layout = pane.ltext!;
   const side = layout.side ?? "left";
-
   const gap = Math.max(0, layout.gap);
+
   const topH = Math.max(40, Math.floor(bodyH * layout.topHeightRatio));
   const topW = Math.max(120, Math.floor(bodyW * layout.topWidthRatio));
 
@@ -272,29 +268,20 @@ function CanvasLTextBody({ pane, source }: { pane: Pane; source?: TextSource }) 
 
   const text = source?.content ?? "";
 
-  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const tokens = useMemo(() => tokenize(text), [text]);
+
+  const [startTok, setStartTok] = useState(0);
+  const startTokRef = useRef(0);
+  useEffect(() => {
+    // reset to top when source changes
+    setStartTok(0);
+    startTokRef.current = 0;
+  }, [source?.id]);
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const wrapRef = useRef<HTMLDivElement | null>(null);
 
-  const lines = useMemo(() => {
-    return layoutLTextLines({
-      text,
-      bodyW,
-      topW,
-      topH,
-      gap,
-      side,
-      font,
-      lineHeightPx,
-    });
-  }, [text, bodyW, topW, topH, gap, side, font, lineHeightPx]);
-
-  const totalHeight = useMemo(() => {
-    if (lines.length === 0) return bodyH;
-    const last = lines[lines.length - 1];
-    // ensure scroll area is at least viewport height
-    return Math.max(bodyH, last.y + lineHeightPx * 2);
-  }, [lines, bodyH, lineHeightPx]);
-
+  // clip path for the visible L shape (visual only)
   const clip =
     side === "left"
       ? `polygon(
@@ -314,250 +301,251 @@ function CanvasLTextBody({ pane, source }: { pane: Pane; source?: TextSource }) 
           ${pct(bodyW - topW, bodyW)} ${pct(topH, bodyH)}
         )`;
 
-  useLayoutEffect(() => {
-    const scroller = scrollRef.current;
-    const canvas = canvasRef.current;
-    if (!scroller || !canvas) return;
+  // Render current viewport for a given start token
+  const render = useMemo(() => {
+    return () => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
 
-    const dpr = window.devicePixelRatio || 1;
+      const dpr = window.devicePixelRatio || 1;
+      canvas.style.width = `${bodyW}px`;
+      canvas.style.height = `${bodyH}px`;
+      canvas.width = Math.floor(bodyW * dpr);
+      canvas.height = Math.floor(bodyH * dpr);
 
-    canvas.style.width = `${bodyW}px`;
-    canvas.style.height = `${bodyH}px`;
-    canvas.width = Math.floor(bodyW * dpr);
-    canvas.height = Math.floor(bodyH * dpr);
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
 
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
-
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.font = font;
-    ctx.textBaseline = "top";
-
-    const render = () => {
-      const scrollTop = scroller.scrollTop;
-
-      // clear
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, bodyW, bodyH);
-
-      // draw visible lines
-      const y0 = scrollTop;
-      const y1 = scrollTop + bodyH;
-
-      // quick seek
-      let i = 0;
-      while (i < lines.length && lines[i].y + lineHeightPx < y0) i++;
-
+      ctx.font = font;
+      ctx.textBaseline = "top";
       ctx.fillStyle = "#e9e7df";
-      for (; i < lines.length; i++) {
-        const ln = lines[i];
-        if (ln.y > y1) break;
-        ctx.fillText(ln.text, ln.x, ln.y - scrollTop);
+
+      if (tokens.length === 0) {
+        ctx.fillText("Drop a file here…", 0, 0);
+        return;
+      }
+
+      // layout only the viewport
+      const topX = side === "left" ? 0 : Math.max(0, bodyW - topW);
+
+      let y = 0;
+      let idx = startTokRef.current;
+
+      // tiny paragraph spacing support:
+      // token = "\n" means blank line
+      const maxLines = Math.floor(bodyH / lineHeightPx) + 4;
+
+      for (let lineNo = 0; lineNo < maxLines && y < bodyH; lineNo++) {
+        // Handle explicit newlines (blank lines)
+        if (idx < tokens.length && tokens[idx] === "\n") {
+          y += lineHeightPx;
+          idx++;
+          continue;
+        }
+
+        const inTop = y < topH;
+        const maxW = inTop ? topW : bodyW;
+        const x = inTop ? topX : 0;
+
+        const { line, nextIdx } = buildLine(ctx, tokens, idx, maxW);
+        if (line.length === 0 && nextIdx === idx) break;
+
+        ctx.fillText(line, x, y);
+        y += lineHeightPx;
+        idx = nextIdx;
+
+        // mild paragraph spacing if next token is newline
+        if (idx < tokens.length && tokens[idx] === "\n") {
+          // keep the newline token; it will be consumed next loop
+          y += Math.floor(lineHeightPx * 0.25);
+        }
+      }
+
+      // Save how far we got (used for scrollbar thumb)
+      lastViewportEndTok.current = idx;
+    };
+  }, [bodyW, bodyH, font, lineHeightPx, side, topH, topW, tokens]);
+
+  // track viewport end for crude progress
+  const lastViewportEndTok = useRef(0);
+
+  // Draw on any relevant change
+  useLayoutEffect(() => {
+    startTokRef.current = startTok;
+    render();
+  }, [startTok, render]);
+
+  // Wheel scrolling: advance startTok by estimated lines * tokens-per-line
+  useEffect(() => {
+    const el = wrapRef.current;
+    if (!el) return;
+
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+
+      // How many "lines" did user scroll?
+      const lines = e.deltaY / lineHeightPx;
+
+      // Estimate tokens per line based on current top region width (conservative)
+      const avgCharW = fontSize * 0.52;
+      const charsPerLineTop = Math.max(10, Math.floor((topW || bodyW) / avgCharW));
+      const estTokensPerLine = Math.max(4, Math.floor(charsPerLineTop / 6)); // ~6 chars/token
+
+      const deltaTokens = Math.trunc(lines * estTokensPerLine);
+
+      if (deltaTokens !== 0) {
+        setStartTok((cur) => clampInt(cur + deltaTokens, 0, Math.max(0, tokens.length - 1)));
       }
     };
 
-    render();
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => el.removeEventListener("wheel", onWheel);
+  }, [tokens.length, lineHeightPx, fontSize, topW, bodyW]);
 
-    let raf = 0;
-    const onScroll = () => {
-      cancelAnimationFrame(raf);
-      raf = requestAnimationFrame(render);
-    };
-
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      cancelAnimationFrame(raf);
-      scroller.removeEventListener("scroll", onScroll);
-    };
-  }, [lines, bodyW, bodyH, font, lineHeightPx]);
+  // Simple progress thumb (not a true scrollbar, but helps)
+  const progress = tokens.length > 0 ? startTok / tokens.length : 0;
 
   return (
     <div style={{ height: innerH, padding: pad }}>
       <div
-        ref={scrollRef}
+        ref={wrapRef}
         style={{
           width: bodyW,
           height: bodyH,
-          overflow: "auto",
+          position: "relative",
           clipPath: clip,
           background: "rgba(255,255,255,0.02)",
           border: "1px solid rgba(255,255,255,0.08)",
           borderRadius: 12,
-          position: "relative",
+          overflow: "hidden",
+          userSelect: "none",
         }}
+        title="Scroll with trackpad/wheel"
       >
-        {/* IMPORTANT: sticky canvas stays in the viewport while content scrolls */}
         <canvas
           ref={canvasRef}
           style={{
-            position: "sticky",
-            top: 0,
-            left: 0,
+            position: "absolute",
+            inset: 0,
             pointerEvents: "none",
-            display: "block",
           }}
         />
 
-        {/* Spacer creates scroll height */}
-        <div style={{ height: totalHeight, width: "100%" }} />
+        {/* fake thumb */}
+        <div
+          style={{
+            position: "absolute",
+            right: 6,
+            top: 6,
+            width: 6,
+            height: bodyH - 12,
+            borderRadius: 999,
+            background: "rgba(255,255,255,0.04)",
+          }}
+        />
+        <div
+          style={{
+            position: "absolute",
+            right: 6,
+            top: 6 + Math.floor((bodyH - 24) * progress),
+            width: 6,
+            height: 18,
+            borderRadius: 999,
+            background: "rgba(200,220,255,0.25)",
+          }}
+        />
       </div>
     </div>
   );
 }
 
-function layoutLTextLines(args: {
-  text: string;
-  bodyW: number;
-  topW: number;
-  topH: number;
-  gap: number;
-  side: "left" | "right";
-  font: string;
-  lineHeightPx: number;
-}): Array<{ y: number; x: number; text: string }> {
-  const { text, bodyW, topW, topH, gap, side, font, lineHeightPx } = args;
-  if (!text) return [{ y: 0, x: 0, text: "Drop a file here…" }];
+/** Tokenize into words + newline markers. */
+function tokenize(text: string): string[] {
+  const t = text.replace(/\r\n/g, "\n");
+  const parts: string[] = [];
+  const lines = t.split("\n");
 
-  const m = document.createElement("canvas");
-  const ctx = m.getContext("2d")!;
-  ctx.font = font;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trimEnd();
+    if (line.length > 0) {
+      const toks = line.match(/\S+/g) ?? [];
+      parts.push(...toks);
+    }
+    if (i !== lines.length - 1) parts.push("\n");
+  }
+  return parts;
+}
 
-  const out: Array<{ y: number; x: number; text: string }> = [];
-  let y = 0;
+/** Build one line starting at token index `i` that fits maxW. */
+function buildLine(
+  ctx: CanvasRenderingContext2D,
+  tokens: string[],
+  i: number,
+  maxW: number
+): { line: string; nextIdx: number } {
+  let idx = i;
 
-  const topX = side === "left" ? 0 : Math.max(0, bodyW - topW);
+  // skip leading newlines
+  while (idx < tokens.length && tokens[idx] === "\n") idx++;
 
-  const pushLine = (line: string, lineY: number) => {
-    const region = regionAtY(lineY, topH, gap);
-    const x = region === "top" ? topX : 0;
-    out.push({ y: lineY, x, text: line });
-  };
+  if (idx >= tokens.length) return { line: "", nextIdx: idx };
 
-  // Split paragraphs, but keep empty lines
-  const paras = text.replace(/\r\n/g, "\n").split("\n");
+  let line = "";
+  while (idx < tokens.length) {
+    const tok = tokens[idx];
+    if (tok === "\n") break;
 
-  for (const rawPara of paras) {
-    const para = rawPara.trimEnd();
-
-    if (para.trim().length === 0) {
-      y += lineHeightPx; // blank line spacing
+    const cand = line ? `${line} ${tok}` : tok;
+    if (ctx.measureText(cand).width <= maxW) {
+      line = cand;
+      idx++;
       continue;
     }
 
-    // Tokenize into "words" preserving punctuation attached.
-    // e.g. ["Hello,", "world!"] not ["Hello", ",", "world", "!"]
-    const tokens = para.match(/\S+/g) ?? [];
+    // cand doesn't fit
+    if (line) break;
 
-    let line = "";
-
-    for (let i = 0; i < tokens.length; i++) {
-      const tok = tokens[i];
-      const candidate = line ? `${line} ${tok}` : tok;
-
-      const region = regionAtY(y, topH, gap);
-      const maxW = region === "top" ? topW : bodyW;
-
-      if (measure(ctx, candidate) <= maxW) {
-        line = candidate;
-        continue;
-      }
-
-      // Candidate doesn't fit.
-      if (line) {
-        // Commit current line, start new with token.
-        pushLine(line, y);
-        y += lineHeightPx;
-        line = tok;
-
-        // If token itself doesn't fit, hard-break it now.
-        const region2 = regionAtY(y, topH, gap);
-        const maxW2 = region2 === "top" ? topW : bodyW;
-        if (measure(ctx, line) > maxW2) {
-          const parts = hardBreakWord(ctx, line, maxW2);
-          for (let k = 0; k < parts.length - 1; k++) {
-            pushLine(parts[k], y);
-            y += lineHeightPx;
-          }
-          line = parts[parts.length - 1];
-        }
-      } else {
-        // line is empty but tok doesn't fit: hard-break token.
-        const parts = hardBreakWord(ctx, tok, maxW);
-        for (let k = 0; k < parts.length - 1; k++) {
-          pushLine(parts[k], y);
-          y += lineHeightPx;
-        }
-        line = parts[parts.length - 1];
-      }
-
-      // Safety: if after all that, line still doesn't fit (rare), break by chars.
-      const region3 = regionAtY(y, topH, gap);
-      const maxW3 = region3 === "top" ? topW : bodyW;
-      if (measure(ctx, line) > maxW3) {
-        const parts = hardBreakWord(ctx, line, maxW3);
-        if (parts.length) {
-          for (let k = 0; k < parts.length - 1; k++) {
-            pushLine(parts[k], y);
-            y += lineHeightPx;
-          }
-          line = parts[parts.length - 1];
-        }
-      }
+    // single token too long => hard break token
+    const chunk = hardBreakToken(ctx, tok, maxW);
+    line = chunk;
+    // advance token index only if we consumed whole token; otherwise we replace current token remainder
+    const rest = tok.slice(chunk.length);
+    if (rest.length > 0) {
+      tokens[idx] = rest; // mutate token array in-place for v1; fast and works
+    } else {
+      idx++;
     }
-
-    if (line) {
-      // Final line in paragraph
-      pushLine(line, y);
-      y += lineHeightPx;
-    }
-
-    // paragraph spacing
-    y += Math.floor(lineHeightPx * 0.35);
+    break;
   }
 
-  return out;
+  return { line, nextIdx: idx };
 }
 
-function regionAtY(y: number, topH: number, gap: number): "top" | "bottom" {
-  // top region is [0, topH)
-  // gap is [topH, topH+gap) but we just treat it like bottom width (doesn't matter much)
-  return y < topH ? "top" : "bottom";
-}
+function hardBreakToken(ctx: CanvasRenderingContext2D, tok: string, maxW: number): string {
+  if (tok.length <= 1) return tok;
 
-function measure(ctx: CanvasRenderingContext2D, s: string) {
-  return ctx.measureText(s).width;
-}
+  let lo = 1;
+  let hi = tok.length;
+  let best = 1;
 
-function hardBreakWord(ctx: CanvasRenderingContext2D, word: string, maxW: number): string[] {
-  // Break a long token into pieces that fit maxW.
-  // Uses binary-ish incremental with fallback.
-  const parts: string[] = [];
-  let i = 0;
-
-  while (i < word.length) {
-    // Find the longest prefix starting at i that fits.
-    let lo = i + 1;
-    let hi = word.length;
-    let best = i + 1;
-
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const chunk = word.slice(i, mid);
-      if (measure(ctx, chunk) <= maxW || mid === i + 1) {
-        best = mid;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const chunk = tok.slice(0, mid);
+    const w = ctx.measureText(chunk).width;
+    if (w <= maxW) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
     }
-
-    // Ensure progress
-    if (best <= i) best = i + 1;
-
-    parts.push(word.slice(i, best));
-    i = best;
   }
+  return tok.slice(0, best);
+}
 
-  return parts;
+function clampInt(v: number, lo: number, hi: number) {
+  return Math.max(lo, Math.min(hi, v));
 }
 
 function pct(part: number, whole: number) {

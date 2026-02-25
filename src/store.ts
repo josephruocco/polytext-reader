@@ -4,9 +4,6 @@ import type { Pane, ReaderProject, TextSource } from "./types";
 const CANVAS_W = 1600;
 const CANVAS_H = 1000;
 
-const MIN_W = 220;
-const MIN_H = 180;
-
 function uid(prefix = "id") {
   return `${prefix}_${Math.random().toString(36).slice(2, 9)}`;
 }
@@ -22,14 +19,14 @@ function defaultProject(): ReaderProject {
       name: "Center Text",
       type: "text",
       content:
-        "Drop a file into any pane.\n\nUse Make L-shape on a pane to turn it into ONE connected Talmud-style block: narrow top region flowing into wide bottom region.",
+        "Drop a file into any pane.\n\nUse Make L-shape on a pane to turn it into ONE connected Talmud-style block: narrow top region flowing into wide bottom region.\n\nUse Mirror L to flip which side the narrow region sits on.",
     },
     {
       id: srcSide,
       name: "Commentary",
       type: "text",
       content:
-        "This is your commentary text.\n\nMake L-shape on this pane to get a single connected block.\n\nResize it and the split adjusts automatically.",
+        "Commentary text.\n\nResize the pane and the split adjusts.\n\nNow: scrolling works inside the L block, and the flow split snaps to word boundaries.",
     },
     { id: srcNotes, name: "Notes", type: "text", content: "Notes go here." },
   ];
@@ -117,8 +114,9 @@ type State = {
 
   dropTextFileIntoPane: (paneId: string, fileName: string, content: string) => void;
 
-  // NEW: convert a pane into ONE connected L-shaped text pane
-  makeLShapeFromPane: (paneId: string) => void;
+  // L-shape controls
+  makeLShapeFromPane: (paneId: string) => void; // toggle on/off
+  mirrorLShapeSide: (paneId: string) => void; // flip left/right
 };
 
 export const useReaderStore = create<State>((set, get) => ({
@@ -235,25 +233,45 @@ export const useReaderStore = create<State>((set, get) => ({
       const target = panes.find((p) => p.id === paneId);
       if (!target) return s;
 
-      // Toggle: if already ltext -> switch back to normal text
+      const maxZ = Math.max(...panes.map((p) => p.z), 0);
+
       if (target.kind === "ltext") {
         const next = panes.map((p) =>
-          p.id === paneId ? { ...p, kind: "text" as const, ltext: undefined } : p
+          p.id === paneId ? { ...p, kind: "text" as const, ltext: undefined, z: maxZ + 1 } : p
         );
         return { project: { ...s.project, panes: next } };
       }
+
+      const nextPane: Pane = {
+        ...target,
+        z: maxZ + 1,
+        kind: "ltext",
+        ltext: {
+          topHeightRatio: 0.42,
+          topWidthRatio: 0.62,
+          gap: 12,
+          side: "left",
+        },
+      };
+
+      const next = panes.map((p) => (p.id === paneId ? nextPane : p));
+      return { project: { ...s.project, panes: next, selectedPaneId: paneId } };
+    }),
+
+  mirrorLShapeSide: (paneId) =>
+    set((s) => {
+      const panes = s.project.panes;
+      const target = panes.find((p) => p.id === paneId);
+      if (!target || target.kind !== "ltext" || !target.ltext) return s;
 
       const maxZ = Math.max(...panes.map((p) => p.z), 0);
 
       const nextPane: Pane = {
         ...target,
         z: maxZ + 1,
-        kind: "ltext",
-        // default L geometry
         ltext: {
-          topHeightRatio: 0.42,
-          topWidthRatio: 0.62,
-          gap: 12,
+          ...target.ltext,
+          side: target.ltext.side === "left" ? "right" : "left",
         },
       };
 
