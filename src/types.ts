@@ -7,7 +7,14 @@ export interface TextSource {
   content: string;
 }
 
-export type PaneKind = "text";
+export type PaneKind = "text" | "ltext";
+
+export type LTextLayout = {
+  // ratios relative to pane inner content area (after padding + header)
+  topHeightRatio: number; // e.g. 0.42
+  topWidthRatio: number;  // e.g. 0.62
+  gap: number;            // px gap between top and bottom region
+};
 
 export interface Pane {
   id: string;
@@ -21,13 +28,12 @@ export interface Pane {
 
   sourceId?: string;
 
-  // linked-frame (optional, for later)
-  flowId?: string;
-  flowOrder?: number;
-
   fontSize: number;
   lineHeight: number;
   padding: number;
+
+  // Only used when kind === "ltext"
+  ltext?: LTextLayout;
 }
 
 export interface ReaderProject {
